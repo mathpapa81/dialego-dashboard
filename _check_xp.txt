@@ -1,0 +1,462 @@
+/**
+ * 🏅 학생 XP 서버 동기화 — '학생 XP' 탭 (2026-12-06, Apps Script v35)
+ *
+ * 왜 만들었나
+ *   학생 앱 '디알레고의 전사' 의 XP 총점은 그 폰 브라우저(localStorage)에만 저장돼서
+ *   원장님이 사무실 대시보드에서 볼 수 없었습니다. 이제 학생 앱이 로그인·XP 변동 때
+ *   XP 를 서버로 조용히 보내고(saveXp), 원장님은 대시보드에서 전원 XP 를 봅니다(adminXpSummary).
+ *
+ * 시트 — '디알레고 시험·오답 관리시스템' 의 새 탭 **`학생 XP`**
+ *   학생ID | 이름 | 총XP | 레벨 | 기본XP | 게임XP | 연속보너스XP | 동기화시각 | 비고
+ *   · 한 학생 = 한 줄. 값은 늘어나기만 합니다(줄었다는 신호는 무시).
+ *
+ * API (Code.gs 의 apiDispatch_ 가 부릅니다)
+ *   saveXp          (학생 토큰) token, total, lv, base, game, bonus → '학생 XP' 저장
+ *   adminXpSummary  (원장님 PIN/토큰) pin → 재원생 전원 목록 + 서버가 계산한 기본XP
+ *   adminXpSeed     (원장님 PIN/토큰) pin → 전원의 '기본XP'를 한 번 채워 넣기(동기화 안 된 학생도 숫자가 보이게)
+ *
+ * 안전 규칙
+ *   · 체험 계정(0000 · demo 토큰)은 **절대 시트에 쓰지 않습니다.**
+ *   · 이미 저장된 게임XP·연속보너스XP·기본XP 가 더 크면 Math.max 로 지킵니다.
+ *   · 기본XP 는 서버 기록(오답 기록 · 만점 기록 · 매일 인증 · 노트 인증)으로 다시 계산합니다.
+ */
+
+var SHEET_XP = '학생 XP';
+var XPX_HEADERS = ['학생ID', '이름', '총XP', '레벨', '기본XP', '게임XP', '연속보너스XP', '동기화시각', '비고', '게임별XP'];
+/* '게임별XP' 는 {"soko":320,"mental":80} 같은 JSON 문자열입니다(2026-12-08). 원장님 대시보드 XP 상세가 게임마다 몇 XP인지 보여 줍니다. */
+
+/* 앱(Index.html)의 LV_T · GIFT_TABLE · XP_RULE 과 같은 숫자입니다. 한쪽을 고치면 다른 쪽도 고치세요. */
+var XPX_LEVELS = [
+  { lv: 1, name: '견습 전사', xp: 0 },
+  { lv: 2, name: '계산 수습생', xp: 150 },
+  { lv: 3, name: '규칙 탐험가', xp: 400 },
+  { lv: 4, name: '오답 사냥꾼', xp: 800 },
+  { lv: 5, name: '논리 기사', xp: 1400 },
+  { lv: 6, name: '수리 마스터', xp: 2200 },
+  { lv: 7, name: '전설의 개념맨', xp: 3200 }
+];
+var XPX_GIFTS = XPX_LEVELS.slice(1).map(function (l) { return l.xp; });   // 150·400·800·1400·2200·3200
+var XPX_RULE = { exam: 40, solve: 15, tryfail: 5, perfect: 80, daily: 20, note: 30 };
+var XPX_DAILY_BONUS = { 2: 5, 3: 10, 4: 15 };
+var XPX_DAILY_BONUS_MAX = 20;
+var XPX_DAILY_MAX = 400;     // 앱 xpBulk('daily:', Math.min(S.ci.total, 400), 20)
+var XPX_NOTE_MAX = 200;      // 앱 xpBulk('note:', Math.min(S.note.totalSubmissions, 200), 30)
+var XPX_DEMO_IDS = { '0000': 1, 'S000': 1 };
+
+/* ─────────────────────────── 기본 도구 ─────────────────────────── */
+
+function xpxNow_() {
+  return Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss');
+}
+
+/** 숫자로 바꾸되 이상한 값은 0 (음수·NaN 금지) */
+function xpxNum_(v) {
+  var n = Number(String(v == null ? 0 : v).replace(/[,\s]/g, ''));
+  if (!isFinite(n) || n < 0) return 0;
+  return Math.round(n);
+}
+
+/** XP → 레벨(1~7) · 다음 레벨까지 남은 XP · 도달한 선물 수 */
+function xpxLevel_(xp) {
+  var idx = 0, i;
+  for (i = 0; i < XPX_LEVELS.length; i++) if (xp >= XPX_LEVELS[i].xp) idx = i;
+  var cur = XPX_LEVELS[idx], next = XPX_LEVELS[idx + 1] || null;
+  var gifts = 0;
+  for (i = 0; i < XPX_GIFTS.length; i++) if (xp >= XPX_GIFTS[i]) gifts = i + 1;
+  return {
+    lv: cur.lv, name: cur.name, max: !next,
+    next: next ? next.xp : 0, need: next ? (next.xp - xp) : 0,
+    gifts: gifts,
+    nextGift: gifts < XPX_GIFTS.length ? XPX_GIFTS[gifts] : 0,
+    needGift: gifts < XPX_GIFTS.length ? Math.max(0, XPX_GIFTS[gifts] - xp) : 0
+  };
+}
+
+/** '학생 XP' 탭 (없으면 머리글·서식까지 만든다) */
+function xpxSheet_(create) {
+  var ss = ss_();
+  var sh = ss.getSheetByName(SHEET_XP);
+  if (!sh) {
+    if (!create) return null;
+    sh = ss.insertSheet(SHEET_XP);
+  }
+  var width = Math.max(sh.getLastColumn(), XPX_HEADERS.length);
+  var head = sh.getRange(1, 1, 1, width).getValues()[0].map(function (h) { return String(h).trim(); });
+  if (head.join('') === '') {
+    sh.getRange(1, 1, 1, XPX_HEADERS.length).setValues([XPX_HEADERS]);
+    var hr = sh.getRange(1, 1, 1, XPX_HEADERS.length);
+    hr.setBackground('#14213D').setFontColor('#F6D48A').setFontWeight('bold')
+      .setHorizontalAlignment('center').setVerticalAlignment('middle').setWrap(true);
+    sh.setRowHeight(1, 30);
+    sh.setFrozenRows(1);
+    // ID·시각은 텍스트 서식이어야 앞자리 0 이 사라지지 않는다
+    sh.getRange(2, 1, Math.max(sh.getMaxRows() - 1, 1), 1).setNumberFormat('@');
+    sh.getRange(2, 8, Math.max(sh.getMaxRows() - 1, 1), 1).setNumberFormat('@');
+    try {
+      sh.setColumnWidth(1, 74); sh.setColumnWidth(2, 84); sh.setColumnWidth(3, 74);
+      sh.setColumnWidth(4, 54); sh.setColumnWidth(5, 74); sh.setColumnWidth(6, 70);
+      sh.setColumnWidth(7, 96); sh.setColumnWidth(8, 146); sh.setColumnWidth(9, 190);
+      sh.setTabColor('#F6D48A');
+    } catch (e) {}
+    SpreadsheetApp.flush();
+  }
+  /* 2026-12-08 — 게임별XP 열(10번째)이 없으면 머리글만 붙인다(기존 값은 그대로) */
+  try {
+    if (String(sh.getRange(1, 10, 1, 1).getValue() || '').trim() !== '게임별XP') {
+      sh.getRange(1, 10).setValue('게임별XP').setBackground('#14213D').setFontColor('#F6D48A')
+        .setFontWeight('bold').setHorizontalAlignment('center').setVerticalAlignment('middle');
+      sh.setColumnWidth(10, 220);
+    }
+  } catch (e) {}
+  return sh;
+}
+
+/** '학생 XP' 탭 전체 → { byId: {id: {...}}, count } */
+function xpxRows_() {
+  var sh = xpxSheet_(true);
+  var last = sh.getLastRow();
+  var out = { byId: {}, count: 0, lastRow: last };
+  if (last < 2) return out;
+  var vals = sh.getRange(2, 1, last - 1, XPX_HEADERS.length).getValues();
+  for (var i = 0; i < vals.length; i++) {
+    var r = vals[i];
+    var id = String(r[0] || '').trim();
+    if (!id) continue;
+    out.byId[id] = {
+      id: id, name: String(r[1] || '').trim(),
+      total: xpxNum_(r[2]), lv: xpxNum_(r[3]),
+      base: xpxNum_(r[4]), game: xpxNum_(r[5]), bonus: xpxNum_(r[6]),
+      syncAt: fmtCell_(r[7]), note: String(r[8] || '').trim(),
+      games: xpxGames_(r[9]),
+      row: i + 2
+    };
+    out.count++;
+  }
+  return out;
+}
+
+/** 한 학생 줄 쓰기 (없으면 마지막 줄 아래에 추가). values 는 9칸 */
+/** 게임별XP 값 → {게임: XP} (없거나 깨졌으면 null) */
+function xpxGames_(v) {
+  if (v && typeof v === 'object') return v;
+  var t = String(v || '').trim();
+  if (!t) return null;
+  try {
+    var o = JSON.parse(t), out = {}, n = 0;
+    for (var k in o) if (o.hasOwnProperty(k)) { var x = xpxNum_(o[k]); if (x > 0) { out[k] = x; n++; } }
+    return n ? out : null;
+  } catch (e) { return null; }
+}
+
+function xpxWrite_(id, o) {
+  var sh = xpxSheet_(true);
+  var row = o.row || 0;
+  if (!row) {
+    var last = sh.getLastRow();
+    var ids = last >= 2 ? sh.getRange(2, 1, last - 1, 1).getValues() : [];
+    for (var i = 0; i < ids.length; i++) {
+      if (String(ids[i][0] || '').trim() === id) { row = i + 2; break; }
+    }
+    if (!row) row = last + 1;
+  }
+  var lv = xpxLevel_(o.total).lv;
+  var cells = [id, o.name || '', o.total, lv, o.base, o.game, o.bonus, o.syncAt || '', o.note || '',
+               (o.games && typeof o.games === 'object' && Object.keys(o.games).length) ? JSON.stringify(o.games) : (o.games || '')];
+  sh.getRange(row, 1, 1, XPX_HEADERS.length).setValues([cells]);
+  sh.getRange(row, 1).setNumberFormat('@');
+  sh.getRange(row, 8).setNumberFormat('@');
+  return row;
+}
+
+/**
+ * 재원생 명부 — '학생 명부' 원본에서 상태까지 읽는다.
+ * 퇴원생·가상 학생(TEST-001)은 XP 목록에서 뺀다.
+ */
+function xpxRoster_() {
+  return readTable_(SHEET_ROSTER).map(function (r) {
+    return {
+      id: String(r['학생ID'] || '').trim(),
+      name: String(r['이름'] || '').trim(),
+      grade: String(r['학년'] || '').trim(),
+      team: String(r['반/팀'] || '').trim(),
+      status: String(r['재원 상태'] || r['상태'] || '').trim()
+    };
+  }).filter(function (s) {
+    return s.id && s.name && s.id !== 'TEST-001' && s.status.indexOf('퇴원') < 0;
+  });
+}
+
+/* ─────────────────────────── 기본XP 계산 (서버 기록) ─────────────────────────── */
+
+/**
+ * 서버에 쌓인 기록만으로 학생별 기본XP 를 다시 계산합니다.
+ *   · 시험 1차 응시 +40 (오답 기록이나 만점 기록이 있는 시험마다 한 번)
+ *   · 오답 2차 해결 +15 · 2차 미해결 +5 (시험ID+문항번호마다)
+ *   · 시험 만점 +80 (만점 기록마다)
+ *   · 매일 인증 +20 (제출 1건마다 · 최대 400건)
+ *   · 노트 인증 +30 (제출 1회마다 · 사진 여러 장도 1회 · 최대 200회)
+ *   · 연속 보너스 — 인증한 날의 연속 일수로 2일 +5 · 3일 +10 · 4일 +15 · 5일 이상 +20 (그날 한 번)
+ * 돌려주는 값: { id: { base, exam, solve, tryfail, perfect, daily, dailyN, note, noteN, bonus } }
+ */
+function xpxCompute_() {
+  var out = {};
+  function slot(id) {
+    return out[id] || (out[id] = {
+      base: 0, exam: 0, solve: 0, tryfail: 0, perfect: 0,
+      daily: 0, dailyN: 0, note: 0, noteN: 0, bonus: 0, dates: []
+    });
+  }
+
+  /* 1) 오답 기록 — 응시(시험마다 +40) · 2차 해결/미해결 */
+  var seenExam = {}, seenQ = {};
+  try {
+    records_().forEach(function (r) {
+      var o = slot(r.studentId);
+      var ek = r.studentId + '|' + r.examId;
+      if (!seenExam[ek]) { seenExam[ek] = 1; o.exam += XPX_RULE.exam; }
+      var qk = ek + '|' + r.q;
+      if (seenQ[qk]) return;
+      seenQ[qk] = 1;
+      if (r.status === STATUS_DONE) o.solve += XPX_RULE.solve;
+      else if (r.status === STATUS_FAIL) o.tryfail += XPX_RULE.tryfail;
+    });
+  } catch (e) { /* 오답 기록을 못 읽어도 나머지는 계산한다 */ }
+
+  /* 2) 만점 기록 — 만점 +80 (오답 줄이 없는 만점 제출이면 응시 +40 도 함께) */
+  try {
+    var seenP = {};
+    perfectEntries_().forEach(function (p) {
+      var o = slot(p.studentId);
+      var ek = p.studentId + '|' + p.examId;
+      if (!seenP[ek]) {
+        seenP[ek] = 1;
+        o.perfect += XPX_RULE.perfect;
+        if (!seenExam[ek]) { seenExam[ek] = 1; o.exam += XPX_RULE.exam; }
+      }
+    });
+  } catch (e) {}
+
+  /* 3) 매일 인증 */
+  try {
+    var byStu = {};
+    ciList_().forEach(function (x) {
+      if (!x || !x.studentId) return;
+      (byStu[x.studentId] = byStu[x.studentId] || []).push(String(x.date || ''));
+    });
+    for (var sid in byStu) {
+      if (!byStu.hasOwnProperty(sid)) continue;
+      var o = slot(sid);
+      var list = byStu[sid];
+      o.dailyN = list.length;
+      o.daily = Math.min(list.length, XPX_DAILY_MAX) * XPX_RULE.daily;
+      o.dates = list;
+    }
+  } catch (e) {}
+
+  /* 4) 노트 인증 — 사진 여러 장(묶음)도 1회 */
+  try {
+    var subs = {};
+    ntList_().forEach(function (x) {
+      if (!x || !x.studentId) return;
+      var k = x.studentId + '|' + (x.batch || ('@' + x.id));
+      subs[k] = (subs[k] || 0) + 1;
+    });
+    var cnt = {};
+    for (var k2 in subs) {
+      if (!subs.hasOwnProperty(k2)) continue;
+      var id2 = k2.split('|')[0];
+      cnt[id2] = (cnt[id2] || 0) + 1;
+    }
+    for (var sid2 in cnt) {
+      if (!cnt.hasOwnProperty(sid2)) continue;
+      var o2 = slot(sid2);
+      o2.noteN = cnt[sid2];
+      o2.note = Math.min(cnt[sid2], XPX_NOTE_MAX) * XPX_RULE.note;
+    }
+  } catch (e) {}
+
+  /* 5) 연속 보너스 — 인증한 날짜의 연속 일수 (그날 한 번) */
+  for (var sid3 in out) {
+    if (!out.hasOwnProperty(sid3)) continue;
+    var o3 = out[sid3];
+    var days = {}, list2 = o3.dates || [];
+    list2.forEach(function (d) { if (/^\d{4}-\d{2}-\d{2}$/.test(d)) days[d] = 1; });
+    var arr = Object.keys(days).sort();
+    var prev = '', streak = 0, bonus = 0;
+    arr.forEach(function (d) {
+      streak = (prev && ciAddDays_(prev, 1) === d) ? (streak + 1) : 1;
+      var b = streak >= 5 ? XPX_DAILY_BONUS_MAX : (XPX_DAILY_BONUS[streak] || 0);
+      bonus += b;
+      prev = d;
+    });
+    o3.bonus = bonus;
+    delete o3.dates;
+    o3.base = o3.exam + o3.solve + o3.tryfail + o3.perfect + o3.daily + o3.note;
+  }
+  return out;
+}
+
+/* ─────────────────────────── 학생: XP 저장 ─────────────────────────── */
+
+function apiSaveXp(token, total, lv, base, game, bonus, games) {
+  try {
+    var s = studentFromToken_(token);
+    if (!s) return { ok: false, code: 'unauthorized', message: '다시 로그인해 주세요.' };
+    if (XPX_DEMO_IDS[s.id]) return { ok: false, code: 'demo_account', message: '체험 계정은 서버에 저장하지 않습니다.' };
+
+    var lock = LockService.getScriptLock();
+    lock.waitLock(20000);
+    try {
+      var rows = xpxRows_();
+      var prev = rows.byId[s.id] || null;
+      var b = xpxNum_(base), g = xpxNum_(game), bo = xpxNum_(bonus);
+      var tot = xpxNum_(total);
+
+      /* 값은 줄지 않는다 — 이미 저장된 쪽이 더 크면 그대로 지킨다 */
+      if (prev) {
+        b = Math.max(b, prev.base);
+        g = Math.max(g, prev.game);
+        bo = Math.max(bo, prev.bonus);
+        tot = Math.max(tot, prev.total);
+      }
+      tot = Math.max(tot, b + g + bo);
+
+      /* 게임별XP — 앱이 보낸 {게임: XP} 를 예전 값과 합친다(게임마다 큰 값 유지) */
+      var gm = xpxGames_(games) || {};
+      if (prev && prev.games) {
+        for (var gk in prev.games) if (prev.games.hasOwnProperty(gk)) {
+          gm[gk] = Math.max(xpxNum_(gm[gk]), xpxNum_(prev.games[gk]));
+        }
+      }
+      var row = xpxWrite_(s.id, {
+        row: prev ? prev.row : 0, name: s.name,
+        total: tot, base: b, game: g, bonus: bo,
+        syncAt: xpxNow_(), note: '앱 동기화', games: gm
+      });
+      SpreadsheetApp.flush();
+      var L = xpxLevel_(tot);
+      return {
+        ok: true, id: s.id, row: row,
+        total: tot, base: b, game: g, bonus: bo,
+        lv: L.lv, lvName: L.name, syncedAt: xpxNow_()
+      };
+    } finally {
+      try { lock.releaseLock(); } catch (e) {}
+    }
+  } catch (err) {
+    return { ok: false, code: 'error', message: String(err && err.message || err) };
+  }
+}
+
+/* ─────────────────────────── 원장님: 전원 조회 · 기본XP 채우기 ─────────────────────────── */
+
+/**
+ * 재원생 전원의 XP. 저장값('학생 XP')과 서버 계산 기본XP 를 합쳐 돌려준다.
+ *   응답 students[]: id·name·grade·team·total·lv·lvName·base·game·bonus·gifts·needGift·nextGift·synced·syncedAt·src·note
+ */
+function xpxAdminSummary(token, pin) {
+  try {
+    if (!hwAuthOk_(token, pin)) return { ok: false, code: 'unauthorized', message: '원장님 로그인이 필요합니다.' };
+    var roster = xpxRoster_();
+    var saved = xpxRows_().byId;
+    var comp = xpxCompute_();
+
+    var list = roster.map(function (s) {
+      var sv = saved[s.id] || null;
+      var cp = comp[s.id] || null;
+      var serverBase = cp ? cp.base : 0;
+      var serverBonus = cp ? cp.bonus : 0;
+      var base = Math.max(sv ? sv.base : 0, serverBase);
+      var bonus = Math.max(sv ? sv.bonus : 0, serverBonus);
+      var game = sv ? sv.game : 0;
+      var total = Math.max(sv ? sv.total : 0, base + bonus + game);
+      var L = xpxLevel_(total);
+      var synced = !!(sv && sv.syncAt);
+      return {
+        id: s.id, name: s.name, grade: s.grade, team: s.team,
+        total: total, lv: L.lv, lvName: L.name,
+        base: base, game: game, bonus: bonus,
+        serverBase: serverBase, serverBonus: serverBonus,
+        gifts: L.gifts, nextGift: L.nextGift, needGift: L.needGift,
+        need: L.need, max: L.max,
+        synced: synced, syncedAt: sv ? sv.syncAt : '',
+        src: synced ? 'app' : 'server',
+        note: synced ? (sv.note || '앱 동기화') : '기본XP만 집계(앱 미동기화)',
+        parts: cp ? { exam: cp.exam, solve: cp.solve, tryfail: cp.tryfail, perfect: cp.perfect,
+                      daily: cp.daily, dailyN: cp.dailyN, note: cp.note, noteN: cp.noteN } : null,
+        games: sv ? (sv.games || null) : null
+      };
+    });
+
+    list.sort(function (a, b) {
+      if (b.total !== a.total) return b.total - a.total;
+      return String(a.name).localeCompare(String(b.name));
+    });
+    var sum = 0, top = null, gift1 = 0, syncedN = 0;
+    list.forEach(function (x, i) {
+      x.rank = i + 1;
+      sum += x.total;
+      if (!top || x.total > top.total) top = x;
+      if (x.gifts > 0) gift1++;
+      if (x.synced) syncedN++;
+    });
+
+    return {
+      ok: true, at: xpxNow_(), version: 35,
+      levels: XPX_LEVELS, gifts: XPX_GIFTS, rule: XPX_RULE,
+      students: list,
+      summary: {
+        n: list.length, avg: list.length ? Math.round(sum / list.length) : 0,
+        sum: sum, synced: syncedN, giftReached: gift1,
+        top: top ? { id: top.id, name: top.name, total: top.total } : null
+      }
+    };
+  } catch (err) {
+    return { ok: false, code: 'error', message: String(err && err.message || err) };
+  }
+}
+
+/**
+ * 전원의 현재 기본XP 를 '학생 XP' 탭에 한 번 채워 넣습니다.
+ * 앱이 아직 한 번도 접속하지 않은 학생도 대시보드에 숫자가 보이게 하려는 것.
+ * 이미 앱에서 동기화된 값이 더 크면 그대로 두고, 동기화시각이 있는 줄의 비고는 '앱 동기화'로 유지합니다.
+ */
+function xpxAdminSeed(token, pin) {
+  try {
+    if (!hwAuthOk_(token, pin)) return { ok: false, code: 'unauthorized', message: '원장님 로그인이 필요합니다.' };
+    var lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      var roster = xpxRoster_();
+      var saved = xpxRows_().byId;
+      var comp = xpxCompute_();
+      var now = xpxNow_();
+      var written = 0, synced = 0, fresh = 0;
+
+      roster.forEach(function (s) {
+        var sv = saved[s.id] || null;
+        var cp = comp[s.id] || null;
+        var base = Math.max(sv ? sv.base : 0, cp ? cp.base : 0);
+        var bonus = Math.max(sv ? sv.bonus : 0, cp ? cp.bonus : 0);
+        var game = sv ? sv.game : 0;
+        var total = Math.max(sv ? sv.total : 0, base + bonus + game);
+        var isSynced = !!(sv && sv.syncAt);
+        xpxWrite_(s.id, {
+          row: sv ? sv.row : 0, name: s.name,
+          total: total, base: base, game: game, bonus: bonus,
+          games: sv ? sv.games : null,
+          syncAt: isSynced ? sv.syncAt : '',
+          note: isSynced ? (sv.note || '앱 동기화') : '기본XP 산출(' + now.slice(0, 10) + ' · 앱 미접속)'
+        });
+        written++;
+        if (isSynced) synced++; else fresh++;
+      });
+      SpreadsheetApp.flush();
+      return { ok: true, at: now, written: written, synced: synced, serverOnly: fresh };
+    } finally {
+      try { lock.releaseLock(); } catch (e) {}
+    }
+  } catch (err) {
+    return { ok: false, code: 'error', message: String(err && err.message || err) };
+  }
+}
